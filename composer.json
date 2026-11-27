@@ -1,0 +1,68 @@
+{
+    "name": "neuron-core/iq-stream-php",
+    "description": "IQ-Stream official client library for the PHP ecosystem.",
+    "type": "library",
+    "minimum-stability": "stable",
+    "authors": [
+        {
+            "name": "Valerio Barbera",
+            "email": "valerio@neuron-ai.dev"
+        }
+    ],
+    "license": "MIT",
+    "require": {
+        "php": "^8.1"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.75",
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^10.0",
+        "rector/rector": "^2.0",
+        "tomasvotruba/type-coverage": "^2.0"
+    },
+    "scripts": {
+        "style": [
+            "php-cs-fixer fix --allow-risky=yes"
+        ],
+        "refactor": [
+            "vendor/bin/rector"
+        ],
+        "format": [
+            "@refactor",
+            "@style"
+        ],
+        "analyse": [
+            "vendor/bin/phpstan analyse --memory-limit=1G -v"
+        ],
+        "test": [
+            "vendor/bin/phpunit --colors=always"
+        ],
+		"pre-release": [
+			"@format",
+			"@analyse",
+			"@test"
+		]
+    },
+    "scripts-descriptions": {
+        "analyse": "Run PHPStan static analysis.",
+        "format": "Run PHP CS Fixer and Rector in a pipeline.",
+        "style": "Run PHP CS Fixer to fix coding style issues.",
+        "refactor": "Run rector for code refactoring.",
+        "test": "Run PHPUnit to test",
+		"pre-release": "Run the complete source code verification."
+    },
+    "autoload": {
+        "psr-4": {
+            "IQStream\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "IQStream\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true,
+        "process-timeout": 600
+    }
+}
