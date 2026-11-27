@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace IQStream\Tests\Integration;
 
+use IQStream\Exceptions\IQError;
 use IQStream\Frame;
 use IQStream\IQClient;
 use IQStream\Outcome;
@@ -11,7 +12,6 @@ use IQStream\PublisherOptions;
 use IQStream\Scope;
 use IQStream\ServerUrl;
 use IQStream\StreamId;
-use IQStream\Tests\Support\RecordingReporter;
 use IQStream\Tests\Support\Subscriber;
 use IQStream\Transport\TlsOptions;
 
@@ -24,13 +24,6 @@ use function array_key_last;
  */
 final class PublisherTest extends IntegrationTestCase
 {
-    private RecordingReporter $reporter;
-
-    protected function setUp(): void
-    {
-        $this->reporter = new RecordingReporter();
-    }
-
     public function testPublishesAnAnswerToABrowserThatSubscribedWithItsTicket(): void
     {
         $client = $this->client($this->server());
@@ -68,7 +61,6 @@ final class PublisherTest extends IntegrationTestCase
 
         $this->assertSame(2, $publisher->requests());
         $this->assertSame(Outcome::End, $result->outcome);
-        $this->assertSame([], $this->reporter->errors);
         $this->assertSame([
             ['event' => 'message', 'data' => 'before the tool call'],
             ['event' => 'message', 'data' => 'after it'],
@@ -85,14 +77,14 @@ final class PublisherTest extends IntegrationTestCase
 
         $publisher = $client->publisher($stream);
         $publisher->send('fits');
-        $publisher->send(str_repeat('x', 2048));
-        $result = $publisher->close();
+        // The server's answer comes a moment after the line: at the latest, close() meets it.
+        $error = $this->thrown(static function () use ($publisher): void {
+            $publisher->send(str_repeat('x', 2048));
+            $publisher->close();
+        });
 
-        $this->assertSame(413, $result->status);
-        $this->assertSame('frame_too_large', $result->error);
-        $this->assertTrue($result->closed);
-        $this->assertSame(Outcome::Fail, $result->outcome);
-        $this->assertCount(1, $this->reporter->errors);
+        $this->assertSame(413, $error->status);
+        $this->assertSame('frame_too_large', $error->errorCode);
         $events = $subscriber->events();
         $this->assertSame(['event' => 'message', 'data' => 'fits'], $events[0]);
         $this->assertSame('iq:fail', $events[1]['event']);
@@ -107,14 +99,15 @@ final class PublisherTest extends IntegrationTestCase
         $publisher = $client->publisher($stream);
         // 8 KiB, charged at more than each line's size: the server closes the stream before the tenth. Its answer
         // reaches the publisher a moment later, at the latest in close().
-        for ($frame = 0; $frame < 12; $frame++) {
-            $publisher->send(str_repeat('y', 900));
-        }
-        $result = $publisher->close();
+        $error = $this->thrown(static function () use ($publisher): void {
+            for ($frame = 0; $frame < 12; $frame++) {
+                $publisher->send(str_repeat('y', 900));
+            }
+            $publisher->close();
+        });
 
-        $this->assertTrue($result->closed);
-        $this->assertSame(Outcome::Fail, $result->outcome);
-        $this->assertSame('stream_too_large', $result->error);
+        $this->assertSame(413, $error->status);
+        $this->assertSame('stream_too_large', $error->errorCode);
         $events = $subscriber->events();
         $this->assertSame('iq:fail', $events[array_key_last($events)]['event']);
     }
@@ -168,7 +161,19 @@ final class PublisherTest extends IntegrationTestCase
 
     private function client(ServerUrl $server): IQClient
     {
-        return new IQClient($server, $this->credentials(), options: new PublisherOptions(minOpen: 0, errorReporter: $this->reporter));
+        return new IQClient($server, $this->credentials(), options: new PublisherOptions(minOpen: 0));
+    }
+
+    /** The error a call throws, which fails the test when it throws none. */
+    private function thrown(callable $call): IQError
+    {
+        try {
+            $call();
+        } catch (IQError $error) {
+            return $error;
+        }
+
+        $this->fail('No IQError was thrown.');
     }
 
     private function subscribe(IQClient $client, StreamId $stream): Subscriber

@@ -96,13 +96,14 @@ final class IQClient
      * stream closes with `end` once they are all sent, or with `fail` when `$frames` throws, which goes on.
      *
      * @param iterable<string|Frame> $frames
+     *
+     * @throws IQError when publishing fails: the server refused the stream, or could not be reached
      */
     public function publish(StreamId $stream, iterable $frames): PublishResult
     {
         $publisher = $this->publisher($stream);
         try {
             foreach ($frames as $frame) {
-                // An inert publisher costs nothing: the frames are still drained, so that the run completes.
                 match (true) {
                     $frame instanceof Frame => $publisher->send($frame->data, $frame->event),
                     is_string($frame) => $publisher->send($frame),
@@ -113,7 +114,7 @@ final class IQClient
             try {
                 $publisher->close(Outcome::Fail);
             } catch (IQError) {
-                // What $frames threw is the error to see.
+                // What was thrown first is the error to see: from $frames, or the publisher's own.
             }
 
             throw $thrown;

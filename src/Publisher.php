@@ -27,9 +27,9 @@ use function strlen;
  * frames it holds, resends exactly the missing ones in a new request, and goes on. The server's answer is never
  * written over, and a stream is never started over.
  *
- * Publishing fails open. A publisher that gives up, on a refusal or after its retries, closes the stream with
- * `fail` when the server still holds it, reports the error once, and goes inert: send() returns false, and the
- * run finishes. With OnError::Throw, send() and close() throw the error instead.
+ * A publisher that gives up, on a refusal or after its retries, closes the stream with `fail` when the server may
+ * still hold it, so that subscribers hear of it at once, then throws the IQError from the send() or close() that
+ * met it, and from every one after. It never writes to a log: what a failed stream means is the application's call.
  */
 final class Publisher
 {
@@ -109,12 +109,12 @@ final class Publisher
     }
 
     /**
-     * Sends one frame and returns whether the publisher is alive. `$data` is usually JSON; `$event` an optional SSE
-     * event name.
+     * Sends one frame: true once it is in the request, false when the publisher was closed or aborted. `$data` is
+     * usually JSON; `$event` an optional SSE event name.
      *
      * @throws FrameTooLarge for a line over maxFrameBytes, at once: the publisher stays alive
      * @throws InvalidArgumentException for an invalid event name
-     * @throws IQError with OnError::Throw, once the publisher gave up
+     * @throws IQError once the publisher gave up: the server refused the stream, or could not be reached
      */
     public function send(string $data, ?string $event = null): bool
     {
@@ -123,7 +123,7 @@ final class Publisher
         if ($size > $this->options->maxFrameBytes) {
             throw new FrameTooLarge($size, $this->options->maxFrameBytes);
         }
-        $this->throwIfAsked();
+        $this->throwIfGaveUp();
         if (!$this->alive()) {
             return false;
         }
@@ -134,7 +134,7 @@ final class Publisher
         $this->bytesSent += strlen($line);
 
         $alive = $this->deliver('');
-        $this->throwIfAsked();
+        $this->throwIfGaveUp();
 
         return $alive;
     }
@@ -146,13 +146,13 @@ final class Publisher
      */
     public function keepalive(): bool
     {
-        $this->throwIfAsked();
+        $this->throwIfGaveUp();
         if (!$this->alive()) {
             return false;
         }
 
         $alive = $this->deliver("\n");
-        $this->throwIfAsked();
+        $this->throwIfGaveUp();
 
         return $alive;
     }
@@ -161,7 +161,7 @@ final class Publisher
      * Sends the close line and returns the server's answer. The close line waits until the publisher is
      * `minOpen` old; `$timeout` counts from then. The first outcome wins, and every call returns the same result.
      *
-     * @throws IQError with OnError::Throw, when the publisher gave up
+     * @throws IQError when the publisher gave up, before or during the close
      */
     public function close(Outcome $outcome = Outcome::End, float $timeout = 10.0): PublishResult
     {
@@ -173,7 +173,7 @@ final class Publisher
             $this->clock->sleep($this->created + $this->options->minOpen - $this->clock->now());
             $this->closeWithin($outcome, $this->clock->now() + $timeout);
         }
-        $this->throwIfAsked();
+        $this->throwIfGaveUp();
 
         return $this->result ?? new PublishResult(0);
     }
@@ -236,12 +236,6 @@ final class Publisher
     public function frameSize(string $data, ?string $event = null): int
     {
         return (new Frame($data, $event))->size();
-    }
-
-    /** Whether send() and close() throw the error the publisher gave up on: an adapter reads it with alive(). */
-    public function onError(): OnError
-    {
-        return $this->options->onError;
     }
 
     /**
@@ -377,8 +371,8 @@ final class Publisher
     }
 
     /**
-     * Fails open: the publisher goes inert, closes the stream with `fail` when the server may still hold it open,
-     * so that subscribers get iq:fail now and not after the idle timeout, and reports the error once.
+     * The publisher goes inert and closes the stream with `fail` when the server may still hold it open, so that
+     * subscribers get iq:fail now and not after the idle timeout. The error is thrown from then on.
      */
     private function giveUp(IQError $error, ?Answer $answer, bool $closeIt): void
     {
@@ -407,7 +401,6 @@ final class Publisher
         }
 
         $this->settle($result);
-        $this->report($error);
     }
 
     private function open(): OpenRequest
@@ -490,20 +483,9 @@ final class Publisher
         $this->result ??= $result;
     }
 
-    private function report(IQError $error): void
+    private function throwIfGaveUp(): void
     {
-        $reporter = $this->options->errorReporter
-            ?? ($this->options->onError === OnError::Report ? new ErrorLogReporter() : null);
-        try {
-            $reporter?->report($error);
-        } catch (Throwable) {
-            // Reporting must not break the run either.
-        }
-    }
-
-    private function throwIfAsked(): void
-    {
-        if ($this->error instanceof IQError && $this->options->onError === OnError::Throw) {
+        if ($this->error instanceof IQError) {
             throw $this->error;
         }
     }

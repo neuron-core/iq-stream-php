@@ -10,7 +10,6 @@ use IQStream\Exceptions\FrameTooLarge;
 use IQStream\Exceptions\IQError;
 use IQStream\Frame;
 use IQStream\IQClient;
-use IQStream\OnError;
 use IQStream\Outcome;
 use IQStream\Publisher;
 use IQStream\PublisherOptions;
@@ -19,7 +18,6 @@ use IQStream\StreamId;
 use IQStream\Tests\Support\FakeClock;
 use IQStream\Tests\Support\FakeStreamServer;
 use IQStream\Tests\Support\Fault;
-use IQStream\Tests\Support\RecordingReporter;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -34,13 +32,10 @@ final class PublisherTest extends TestCase
 
     private FakeClock $clock;
 
-    private RecordingReporter $reporter;
-
     protected function setUp(): void
     {
         $this->server = new FakeStreamServer();
         $this->clock = new FakeClock();
-        $this->reporter = new RecordingReporter();
     }
 
     public function testPublishesEveryFrameOverOneRequest(): void
@@ -62,7 +57,6 @@ final class PublisherTest extends TestCase
         $this->assertSame(Outcome::End, $result->outcome);
         $this->assertNull($result->error);
         $this->assertSame(2, $publisher->framesSent());
-        $this->assertSame([], $this->reporter->errors);
     }
 
     public function testACloseIsFinalAndReturnsTheSameResultAgain(): void
@@ -146,25 +140,33 @@ final class PublisherTest extends TestCase
         $publisher = $this->publisher();
         $started = $this->clock->now();
 
-        $this->assertFalse($publisher->send('a'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('a'));
 
         $this->assertFalse($publisher->alive());
-        $error = $publisher->error();
-        $this->assertInstanceOf(IQError::class, $error);
+        $this->assertSame($error, $publisher->error());
         $this->assertSame('unreachable', $error->errorCode);
+        $this->assertNull($error->status);
         $this->assertStringContainsString('Connection refused', $error->getMessage());
-        $this->assertCount(1, $this->reporter->errors);
         // 10 s of retries, then 3 s at most to tell subscribers.
         $this->assertLessThanOrEqual(13.0, $this->clock->now() - $started);
         $this->assertGreaterThan(9.0, $this->clock->now() - $started);
-        $requests = $this->server->requests;
-        $this->assertFalse($publisher->send('b'));
-        $this->assertSame($requests, $this->server->requests);
+    }
 
-        $result = $publisher->close();
-        $this->assertSame(0, $result->status);
-        $this->assertSame('unreachable', $result->error);
-        $this->assertFalse($result->closed);
+    public function testEverySendAndCloseAfterGivingUpThrowsTheSameErrorAndSendsNothing(): void
+    {
+        $this->server->will(Fault::status(403, 'forbidden'));
+        $publisher = $this->publisher();
+        $error = $this->thrown(static fn (): bool => $publisher->send('a'));
+        $requests = $this->server->requests;
+
+        $this->assertSame($error, $this->thrown(static fn (): bool => $publisher->send('b')));
+        $this->assertSame($error, $this->thrown(static fn (): bool => $publisher->keepalive()));
+        $this->assertSame($error, $this->thrown(static fn (): PublishResult => $publisher->close()));
+        $this->assertSame($requests, $this->server->requests);
+        $this->assertSame(403, $error->status);
+        $this->assertSame('forbidden', $error->errorCode);
+        $this->assertSame(self::STREAM, (string) $error->streamId);
+        $this->assertSame('IQ stream ' . self::STREAM . ': the server refused the request (HTTP 403, forbidden)', $error->getMessage());
     }
 
     public function testWaitsForTheServerToLetGoOfALostRequestWithinItsOwnBudget(): void
@@ -173,13 +175,11 @@ final class PublisherTest extends TestCase
         $publisher = $this->publisher();
         $started = $this->clock->now();
 
-        $this->assertFalse($publisher->send('a'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('a'));
 
         $elapsed = $this->clock->now() - $started;
         $this->assertGreaterThan(60.0, $elapsed);
         $this->assertLessThanOrEqual(68.0, $elapsed);
-        $error = $publisher->error();
-        $this->assertInstanceOf(IQError::class, $error);
         $this->assertSame(409, $error->status);
         $this->assertSame('publisher_active', $error->errorCode);
     }
@@ -191,32 +191,28 @@ final class PublisherTest extends TestCase
         $publisher->send('a');
         $this->server->restart();
 
-        $this->assertFalse($publisher->send('b'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('b'));
 
-        $this->assertSame('stream_unknown', $publisher->error()?->errorCode);
+        $this->assertSame('stream_unknown', $error->errorCode);
+        $this->assertSame(409, $error->status);
         $this->assertSame([null, 1], $this->server->continued('open'));
         // Nothing to close: the server does not hold the stream.
         $this->assertSame([], $this->server->continued('post'));
-        $this->assertSame(409, $publisher->close()->status);
     }
 
     public function testGivesUpWhenTheReplayBufferCannotBridgeTheGap(): void
     {
         $this->server->will(Fault::lostAfter(3, 1));
-        $publisher = $this->publisher(new PublisherOptions(minOpen: 0, errorReporter: $this->reporter, replayFrames: 1));
+        $publisher = $this->publisher(new PublisherOptions(minOpen: 0, replayFrames: 1));
 
         foreach (['a', 'b', 'c'] as $data) {
             $publisher->send($data);
         }
-        $this->assertFalse($publisher->send('d'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('d'));
 
-        $this->assertSame('gap', $publisher->error()?->errorCode);
-        $result = $publisher->close();
+        $this->assertSame('gap', $error->errorCode);
         // The stream is closed with fail, so that no browser gets an answer with a hole in it.
         $this->assertSame(Outcome::Fail, $this->server->closedWith);
-        $this->assertTrue($result->closed);
-        $this->assertSame(Outcome::Fail, $result->outcome);
-        $this->assertSame('gap', $result->error);
         $this->assertSame(['a'], $this->server->data());
     }
 
@@ -225,12 +221,12 @@ final class PublisherTest extends TestCase
         $this->server->will(Fault::status(403, 'forbidden'));
         $publisher = $this->publisher();
 
-        $this->assertFalse($publisher->send('a'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('a'));
 
-        $this->assertSame(403, $publisher->error()?->status);
+        $this->assertSame(403, $error->status);
+        // Bad credentials leave nothing to close.
         $this->assertSame([], $this->server->continued('post'));
-        $this->assertCount(1, $this->reporter->errors);
-        $this->assertSame(403, $publisher->close()->status);
+        $this->assertNull($this->server->closedWith);
     }
 
     public function testALineTheServerRefusesClosesTheStreamWithFail(): void
@@ -239,14 +235,13 @@ final class PublisherTest extends TestCase
         $publisher = $this->publisher();
         $publisher->send('a');
 
-        $this->assertFalse($publisher->send('b'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('b'));
 
-        $result = $publisher->close();
-        $this->assertSame(413, $result->status);
-        $this->assertSame('frame_too_large', $result->error);
-        $this->assertTrue($result->closed);
-        $this->assertSame(Outcome::Fail, $result->outcome);
+        $this->assertSame(413, $error->status);
+        $this->assertSame('frame_too_large', $error->errorCode);
+        // A refused line leaves the stream open: it is closed with fail before the error is thrown.
         $this->assertSame(["{\"close\":\"fail\"}\n"], $this->postBodies());
+        $this->assertSame(Outcome::Fail, $this->server->closedWith);
     }
 
     public function testAFrameOverTheLimitIsThrownAndThePublisherGoesOn(): void
@@ -267,23 +262,6 @@ final class PublisherTest extends TestCase
         $this->assertSame(['ok'], $this->server->data());
     }
 
-    public function testWithOnErrorThrowEverySendAndCloseThrowsTheError(): void
-    {
-        $this->server->will(Fault::status(403, 'forbidden'));
-        $publisher = $this->publisher(new PublisherOptions(minOpen: 0, onError: OnError::Throw));
-
-        foreach ([static fn (): bool => $publisher->send('a'), static fn (): bool => $publisher->send('b'), static fn (): PublishResult => $publisher->close()] as $call) {
-            try {
-                $call();
-                $this->fail('The error was not thrown.');
-            } catch (IQError $error) {
-                $this->assertSame(403, $error->status);
-                $this->assertSame('forbidden', $error->errorCode);
-                $this->assertSame(self::STREAM, (string) $error->streamId);
-            }
-        }
-    }
-
     public function testACloseWhoseAnswerWasLostIsFoundClosedByTheQuestionAfterIt(): void
     {
         $this->server->will(Fault::loseAnswer());
@@ -295,7 +273,6 @@ final class PublisherTest extends TestCase
         $this->assertTrue($result->closed);
         $this->assertSame(Outcome::End, $result->outcome);
         $this->assertNull($result->error);
-        $this->assertSame([], $this->reporter->errors);
     }
 
     public function testAStreamTheServerClosedOnItsOwnEndsThePublisher(): void
@@ -306,13 +283,11 @@ final class PublisherTest extends TestCase
         // Silent past the idle timeout too.
         $this->server->closeItself('publisher_idle');
 
-        $this->assertFalse($publisher->send('b'));
+        $error = $this->thrown(static fn (): bool => $publisher->send('b'));
 
-        $result = $publisher->close();
-        $this->assertSame(409, $result->status);
-        $this->assertSame('publisher_idle', $result->reason);
-        $this->assertSame('stream_closed', $result->error);
-        $this->assertCount(1, $this->reporter->errors);
+        $this->assertSame(409, $error->status);
+        $this->assertSame('stream_closed', $error->errorCode);
+        $this->assertSame(Outcome::Fail, $this->server->closedWith);
     }
 
     public function testAKeepaliveContinuesARequestTheServerLetGoOf(): void
@@ -383,12 +358,21 @@ final class PublisherTest extends TestCase
         $this->assertSame(['a'], $this->server->data());
     }
 
+    public function testPublishThrowsTheErrorThePublisherGaveUpOn(): void
+    {
+        $this->server->will(Fault::status(403, 'forbidden'));
+
+        $error = $this->thrown(fn (): PublishResult => $this->client()->publish(new StreamId(self::STREAM), ['a', 'b']));
+
+        $this->assertSame(403, $error->status);
+    }
+
     private function client(?PublisherOptions $options = null): IQClient
     {
         return new IQClient(
             'http://iq.test:8080',
             new Credentials('demo-app', 'test-app-secret-0123456789abcdef0123'),
-            options: $options ?? new PublisherOptions(minOpen: 0, errorReporter: $this->reporter),
+            options: $options ?? new PublisherOptions(minOpen: 0),
             transport: $this->server,
             clock: $this->clock,
         );
@@ -397,6 +381,18 @@ final class PublisherTest extends TestCase
     private function publisher(?PublisherOptions $options = null): Publisher
     {
         return $this->client($options)->publisher(new StreamId(self::STREAM));
+    }
+
+    /** The error a call throws, which fails the test when it throws none. */
+    private function thrown(callable $call): IQError
+    {
+        try {
+            $call();
+        } catch (IQError $error) {
+            return $error;
+        }
+
+        $this->fail('No IQError was thrown.');
     }
 
     /** @return list<string> */
