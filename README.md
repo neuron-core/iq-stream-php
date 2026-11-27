@@ -1,6 +1,6 @@
 # IQ-Stream for PHP
 
-The PHP client of the [IQ-Stream server](https://github.com/neuron-core/iq-stream), which relays an AI agent's answer from your backend to the browser over Server-Sent Events. Your PHP code sends the answer to the server as the model generates it, and the browser shows it as it arrives.
+The PHP client of the [IQ-Stream server](https://iq-stream.dev), which relays an AI agent's answer from your backend to the browser over Server-Sent Events. Your PHP code sends the answer to the server as the model generates it, and the browser shows it as it arrives.
 
 You need PHP 8.1 or later, an IQ-Stream server your backend can reach, and the key and secret of an app on that server.
 
@@ -19,8 +19,7 @@ It has no dependencies. To reach a server over `https://`, PHP needs the `openss
 Put the server's address and your app's credentials in your environment, for example in `.env`:
 
 ```dotenv
-IQ_STREAM_URL=http://iq.internal:8080            # how your backend reaches the server
-IQ_STREAM_PUBLIC_URL=https://stream.example.com  # how browsers reach it, when that is another address
+IQ_STREAM_URL=https://<region>.iq-stream.dev
 IQ_STREAM_APP_KEY=my-app
 IQ_STREAM_APP_SECRET=a-secret-of-at-least-32-bytes
 ```
@@ -40,9 +39,8 @@ use IQStream\Credentials;
 use IQStream\IQClient;
 
 $iq = new IQClient(
-    'http://iq.internal:8080',
+    'https://<region>.iq-stream.dev',
     new Credentials('my-app', $secret),
-    publicUrl: 'https://stream.example.com',
 );
 ```
 
@@ -57,7 +55,7 @@ Each answer is a stream of its own. Making a stream takes two parts of your code
 ```php
 $ticket = $iq->ticket();  // a new stream, and what the browser needs to read it
 
-dispatch(new AnswerChat($messages, $ticket->streamId->value));  // your queue, your worker, your command
+dispatch(new AnswerChat($messages, $ticket->streamId->value));  // The background process that will publish the stream
 
 header('Content-Type: application/json');
 echo json_encode($ticket);  // {"streamId": ..., "token": ..., "url": ..., "expiresAt": ...}
@@ -74,18 +72,17 @@ foreach ($agent->stream($messages) as $chunk) {
     $publisher->send(json_encode($chunk));  // reaches the browser at once
 }
 
-$answer->save();       // keep the answer in your own storage, before the close
 $publisher->close();   // tells the browser the answer is complete
 ```
 
-`AnswerChat` stands for your own job, `$agent->stream()` for your framework's streaming output, and `$answer->save()` for your own persistence. Each `send()` is one event in the browser: send strings, usually JSON.
+`AnswerChat` stands for your own job, `$agent->stream()` for your framework's streaming output. Each `send()` is one event in the browser: send strings, usually JSON.
 
 The browser can subscribe before the agent starts or while it runs: the server keeps the answer's events until the stream is closed, and gives a late browser everything it missed.
 
 **Check that it arrives.** Open the ticket's URL with curl, then run the agent. Each chunk appears as it is sent, and the stream ends with `iq:end`:
 
 ```bash
-curl -N "https://stream.example.com/<streamId>?token=<token>"
+curl -N "https://<region>.iq-stream.dev/<streamId>?token=<token>"
 ```
 
 In the page, read the ticket with the browser client of [`@neuron-core/iq-stream`](https://www.npmjs.com/package/@neuron-core/iq-stream):
