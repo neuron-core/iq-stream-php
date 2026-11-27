@@ -6,6 +6,7 @@ namespace IQStream;
 
 use JsonException;
 
+use function in_array;
 use function is_array;
 use function is_int;
 use function is_string;
@@ -93,5 +94,22 @@ final class Answer
         $value = $this->body['error'] ?? null;
 
         return is_string($value) ? $value : null;
+    }
+
+    /** No answer, or one that says "not now": the stream may still be there, so ask again. */
+    public function retryable(): bool
+    {
+        return in_array($this->status, [0, 502, 503, 504], true)
+            || ($this->status === 409 && $this->error() === 'publisher_active');
+    }
+
+    /** A 200 or 408 that does not say how many frames the stream holds cannot be acted on: it counts as none. */
+    public function usable(): self
+    {
+        if (($this->status === 200 || $this->status === 408) && !$this->closed() && $this->lastEventId() === null) {
+            return self::none('the answer does not say what the stream holds');
+        }
+
+        return $this;
     }
 }
