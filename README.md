@@ -53,12 +53,14 @@ Each answer is a stream of its own. Making a stream takes two parts of your code
 **Give the browser a ticket.** In the request that starts the chat, make a ticket and send it to the page. Start the agent from there, for example in a queued job, and give it the stream's id:
 
 ```php
-$ticket = $iq->ticket();  // a new stream, and what the browser needs to read it
+// a new stream, and what the browser needs to read it
+$ticket = $iq->ticket();
 
-dispatch(new AnswerChat($messages, $ticket->streamId->value));  // The background process that will publish the stream
+// The background process that will publish the stream
+dispatch(new AnswerChat($messages, $ticket->streamId->value));
 
-header('Content-Type: application/json');
-echo json_encode($ticket);  // {"streamId": ..., "token": ..., "url": ..., "expiresAt": ...}
+// {"streamId": ..., "token": ..., "url": ..., "expiresAt": ...}
+return json_encode($ticket);
 ```
 
 **Send the answer as it is generated.** Where the agent runs, open a publisher on that stream and send each chunk of the model's output:
