@@ -7,9 +7,13 @@ namespace IQStream\Tests\Support;
 use IQStream\ServerUrl;
 use RuntimeException;
 
+use function array_filter;
+use function array_values;
 use function fclose;
 use function fgets;
 use function file_get_contents;
+use function implode;
+use function is_array;
 use function is_resource;
 use function preg_match;
 use function proc_close;
@@ -19,6 +23,7 @@ use function sys_get_temp_dir;
 use function tempnam;
 use function trim;
 use function unlink;
+use function unserialize;
 
 use const PHP_BINARY;
 
@@ -63,11 +68,21 @@ final class FakeServer
     /** Waits for the scenario to end, and returns every byte the server read. */
     public function received(): string
     {
+        return implode('', $this->connections());
+    }
+
+    /**
+     * Waits for the scenario to end, and returns the bytes the server read on each connection, in order.
+     *
+     * @return list<string>
+     */
+    public function connections(): array
+    {
         $this->stop();
-        $bytes = (string) file_get_contents($this->record);
+        $connections = unserialize((string) file_get_contents($this->record), ['allowed_classes' => false]);
         @unlink($this->record);
 
-        return $bytes;
+        return is_array($connections) ? array_values(array_filter($connections, is_string(...))) : [];
     }
 
     public function __destruct()

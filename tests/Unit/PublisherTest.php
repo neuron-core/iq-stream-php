@@ -21,6 +21,7 @@ use IQStream\Tests\Support\Fault;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
+use function array_column;
 use function array_fill;
 use function str_repeat;
 
@@ -198,6 +199,28 @@ final class PublisherTest extends TestCase
         $this->assertSame([null, 1], $this->server->continued('open'));
         // Nothing to close: the server does not hold the stream.
         $this->assertSame([], $this->server->continued('post'));
+    }
+
+    public function testAStreamLostWithItsServerIsReportedAndNeverOpenedAgain(): void
+    {
+        // The server that ran the stream crashed: its requests get 503 until the others remove it, then the stream
+        // is unknown.
+        $this->server->will(
+            Fault::answerAfter(1, new Answer(408, ['lastEventId' => 1, 'closed' => false, 'error' => 'read_timeout'])),
+            ...array_fill(0, 4, Fault::status(503, 'unavailable')),
+        );
+        $publisher = $this->publisher();
+        $publisher->send('a');
+        $this->server->restart();
+
+        $error = $this->thrown(static fn (): bool => $publisher->send('b'));
+
+        $this->assertSame(409, $error->status);
+        $this->assertSame('stream_unknown', $error->errorCode);
+        $this->assertFalse($this->server->exists);
+        // Only the first request may open the stream: the continuation and every question after it carry the
+        // lastEventId of the 408.
+        $this->assertSame([null, 1, 1, 1, 1, 1], array_column($this->server->requests, 'continues'));
     }
 
     public function testGivesUpWhenTheReplayBufferCannotBridgeTheGap(): void

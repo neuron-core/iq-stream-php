@@ -1,13 +1,13 @@
 <?php
 
 /**
- * A server that takes one connection and plays one scenario, for SocketTransportTest:
+ * A server that plays one scenario, for SocketTransportTest, on one connection or, for a retry, two:
  *
  *   php fake-server.php <scenario> <record file>
  *
- * It prints "PORT <n>" once it listens, and writes every byte it read from the client to the record file. It
- * plays what the real server cannot be made to do on demand: hold a connection open after an answer, close
- * without one, never answer, stop reading.
+ * It prints "PORT <n>" once it listens, and writes the bytes it read from the client to the record file, one
+ * string per connection. It plays what the real server cannot be made to do on demand: hold a connection open
+ * after an answer, close without one, never answer, stop reading.
  */
 
 declare(strict_types=1);
@@ -22,17 +22,29 @@ if ($server === false) {
 $name = (string) \stream_socket_get_name($server, false);
 echo 'PORT ' . \substr($name, \strrpos($name, ':') + 1) . "\n";
 
-$client = @\stream_socket_accept($server, 10);
-if ($client === false) {
-    \fwrite(\STDERR, "no client\n");
-    exit(1);
-}
-\stream_set_blocking($client, false);
-
+$client = null;
 $received = '';
+/** @var list<string> $connections what each connection before the current one sent */
+$connections = [];
+
+/** Takes the next connection, once the client opens it. The one before is closed, and what it sent kept. */
+$accept = static function () use ($server, &$client, &$received, &$connections): void {
+    if ($client !== null) {
+        \fclose($client);
+        $connections[] = $received;
+        $received = '';
+    }
+    $client = @\stream_socket_accept($server, 10);
+    if ($client === false) {
+        \fwrite(\STDERR, "no client\n");
+        exit(1);
+    }
+    \stream_set_blocking($client, false);
+};
+$accept();
 
 /** Reads for up to `$seconds`, until `$enough` says the bytes so far are enough, or the client closes. */
-$read = static function (float $seconds, ?callable $enough = null) use ($client, &$received): void {
+$read = static function (float $seconds, ?callable $enough = null) use (&$client, &$received): void {
     $deadline = \microtime(true) + $seconds;
     while (($remaining = $deadline - \microtime(true)) > 0) {
         if ($enough !== null && $enough($received)) {
@@ -65,7 +77,7 @@ $requestRead = static function (string $bytes): bool {
     return \str_ends_with($bytes, "\r\n0\r\n\r\n");
 };
 
-$respond = static function (int $status, string $reason, array $body, bool $chunked = false) use ($client): void {
+$respond = static function (int $status, string $reason, array $body, bool $chunked = false) use (&$client): void {
     $json = \json_encode($body, \JSON_THROW_ON_ERROR);
     $head = "HTTP/1.1 {$status} {$reason}\r\nContent-Type: application/json\r\nConnection: close\r\n";
     if ($chunked) {
@@ -105,6 +117,26 @@ switch ($scenario) {
     case 'mute':
         $read(3);
         break;
+    case 'unavailable-then-answer':
+        // A cluster's 503, with Connection: close. The connection is held open to record anything more the client
+        // writes to it, and the retry is answered on a new one.
+        $read(5, $requestRead);
+        $respond(503, 'Service Unavailable', ['error' => 'unavailable']);
+        $read(1);
+        $accept();
+        $read(5, $requestRead);
+        $respond(200, 'OK', ['stream' => 'fake', 'lastEventId' => 0, 'closed' => false]);
+        break;
+    case 'answer-then-continue':
+        // A publish answered before its body ended, with Connection: close, as every passed-through request is.
+        // The connection is held open as above, and the stream continues on a new one.
+        $read(5, $headRead);
+        $respond(408, 'Request Timeout', ['stream' => 'fake', 'lastEventId' => 0, 'closed' => false, 'error' => 'read_timeout']);
+        $read(1);
+        $accept();
+        $read(5, $requestRead);
+        $respond(200, 'OK', ['stream' => 'fake', 'lastEventId' => 1, 'closed' => true, 'outcome' => 'end']);
+        break;
     case 'stall':
         // Stops reading after the head, so that the client's writes fill the buffers.
         $read(5, $headRead);
@@ -116,4 +148,5 @@ switch ($scenario) {
 }
 
 \fclose($client);
-\file_put_contents($record, $received);
+$connections[] = $received;
+\file_put_contents($record, \serialize($connections));

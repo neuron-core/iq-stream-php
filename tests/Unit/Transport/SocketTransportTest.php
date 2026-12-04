@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace IQStream\Tests\Unit\Transport;
 
+use IQStream\Credentials;
 use IQStream\Exceptions\InvalidArgumentException;
+use IQStream\IQClient;
 use IQStream\Outcome;
+use IQStream\PublisherOptions;
 use IQStream\ServerUrl;
 use IQStream\StreamId;
+use IQStream\Tests\Support\FakeClock;
 use IQStream\Tests\Support\FakeServer;
 use IQStream\Transport\OpenRequest;
 use IQStream\Transport\SocketTransport;
@@ -22,6 +26,7 @@ use function stream_socket_server;
 use function strlen;
 use function strrpos;
 use function substr;
+use function substr_count;
 use function usleep;
 
 final class SocketTransportTest extends TestCase
@@ -201,6 +206,44 @@ final class SocketTransportTest extends TestCase
         $server->received();
     }
 
+    public function testAReservationAnswered503IsRetriedOnANewConnection(): void
+    {
+        $server = FakeServer::start('unavailable-then-answer');
+        $clock = new FakeClock();
+
+        $result = $this->client($server, $clock)->reserve(StreamId::random());
+
+        $this->assertSame(200, $result->status);
+        $this->assertSame([0.1], $clock->sleeps);
+        // The 503 said Connection: close, and its connection was held open: nothing more was written to it.
+        [$first, $second] = $server->connections();
+        $this->assertSame(1, substr_count($first, 'POST /'));
+        $this->assertStringEndsWith("\r\n\r\n", $first);
+        $this->assertSame(1, substr_count($second, 'POST /'));
+        $this->assertStringNotContainsString('Last-Event-ID', $first . $second);
+    }
+
+    public function testAPublisherContinuesOnANewConnectionAfterAnAnswer(): void
+    {
+        $server = FakeServer::start('answer-then-continue');
+
+        $publisher = $this->client($server, new FakeClock())->publisher(StreamId::random());
+        $publisher->send('Hello');
+        $result = $publisher->close();
+
+        $this->assertTrue($result->closed);
+        $this->assertSame(1, $result->lastEventId);
+        $this->assertSame(2, $publisher->requests());
+        [$first, $second] = $server->connections();
+        $this->assertSame(1, substr_count($first, 'POST /'));
+        // The continuation: a request of its own on a new connection, with the lastEventId of the 408, and the frame
+        // the 408 said the stream did not hold.
+        [$head, $body] = explode("\r\n\r\n", $second, 2);
+        $this->assertStringStartsWith('POST /', $head);
+        $this->assertStringContainsString("\r\nLast-Event-ID: 0", $head);
+        $this->assertStringContainsString("{\"data\":\"Hello\"}\n{\"close\":\"end\"}\n", $body);
+    }
+
     public function testATokenThatWouldBreakItsHeaderIsRefused(): void
     {
         $this->expectException(InvalidArgumentException::class);
@@ -222,6 +265,16 @@ final class SocketTransportTest extends TestCase
             $this->assertLessThan($deadline, hrtime(true), 'The request never settled.');
             usleep(10_000);
         }
+    }
+
+    private function client(FakeServer $server, FakeClock $clock): IQClient
+    {
+        return new IQClient(
+            $server->url(),
+            new Credentials('demo-app', 'test-app-secret-0123456789abcdef0123'),
+            options: new PublisherOptions(minOpen: 0),
+            clock: $clock,
+        );
     }
 
     private function closedPort(): int

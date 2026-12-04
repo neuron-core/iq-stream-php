@@ -17,6 +17,7 @@ use Throwable;
 use function get_debug_type;
 use function getenv;
 use function is_string;
+use function min;
 use function time;
 
 /**
@@ -29,6 +30,12 @@ final class IQClient
 {
     /** The furthest a token may expire that the server accepts by default (MAX_TOKEN_TTL_S). */
     public const DEFAULT_TOKEN_TTL = 3600;
+
+    /**
+     * How long reserve() retries a server that cannot take it now: a cluster whose Redis blinked, a server still
+     * starting, a slow registry call. Short, since an app often reserves in the request its UI waits on.
+     */
+    private const RESERVE_RETRY = 3.0;
 
     /** How this backend reaches the server. */
     public readonly ServerUrl $url;
@@ -149,13 +156,26 @@ final class IQClient
 
     /**
      * Takes a stream out of `pending` with one empty request, for a run that waits in a queue: from then on the
-     * stream waits the server's idle timeout for its publisher, not its pending timeout.
+     * stream waits the server's idle timeout for its publisher, not its pending timeout. A server that cannot take
+     * it now, or a lost connection, is retried for up to three seconds.
      *
-     * @throws IQError when the server refuses it
+     * @throws IQError when the server refuses it, or cannot take it within three seconds
      */
     public function reserve(StreamId $stream): PublishResult
     {
-        $answer = $this->channel($stream)->post('', Channel::POST_TIMEOUT, null);
+        $channel = $this->channel($stream);
+        $until = $this->clock->now() + self::RESERVE_RETRY;
+        for ($tries = 0; ; $tries++) {
+            // Without Last-Event-ID, each try may open the stream: one whose answer was lost is found by the next.
+            $answer = $channel->post('', Channel::POST_TIMEOUT, null);
+            $left = $until - $this->clock->now();
+            // publisher_active is an answer here, not a "not now": the run has started.
+            if (!$answer->retryable() || $answer->status === 409 || $left <= 0) {
+                break;
+            }
+            // The last try goes out as the time is up.
+            $this->clock->sleep(min(Channel::backoff($tries), $left));
+        }
 
         // publisher_active: the run has started already, which is as good as reserved.
         return $this->accept($stream, $answer, 'publisher_active');

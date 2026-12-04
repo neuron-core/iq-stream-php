@@ -21,6 +21,7 @@ use function json_encode;
 use function print_r;
 use function time;
 use function array_column;
+use function array_fill;
 
 final class IQClientTest extends TestCase
 {
@@ -85,6 +86,38 @@ final class IQClientTest extends TestCase
         $this->server->will(Fault::status(409, 'publisher_active'));
 
         $this->assertSame(409, $this->client()->reserve(new StreamId(self::STREAM))->status);
+    }
+
+    public function testAReservationRetriesAServerThatCannotTakeItNow(): void
+    {
+        // A cluster whose Redis blinked, or a server still starting; then a connection lost before its answer.
+        $this->server->will(Fault::status(503, 'unavailable'), Fault::unreachable());
+
+        $result = $this->client()->reserve(new StreamId(self::STREAM));
+
+        $this->assertSame(200, $result->status);
+        $this->assertTrue($this->server->exists);
+        // Each try may open the stream: none sends Last-Event-ID.
+        $this->assertSame([null, null, null], $this->server->continued('post'));
+        $this->assertSame([0.1, 0.2], $this->clock->sleeps);
+    }
+
+    public function testAReservationGivesUpAfterThreeSecondsOfUnavailable(): void
+    {
+        $this->server->will(...array_fill(0, 60, Fault::status(503, 'unavailable')));
+        $started = $this->clock->now();
+
+        try {
+            $this->client()->reserve(new StreamId(self::STREAM));
+            $this->fail('No IQError was thrown.');
+        } catch (IQError $error) {
+            $this->assertSame(503, $error->status);
+            $this->assertSame('unavailable', $error->errorCode);
+        }
+
+        // Not the publisher's retry budget: the app often reserves in the request its UI waits on.
+        $this->assertSame(3.0, $this->clock->now() - $started);
+        $this->assertCount(6, $this->server->requests);
     }
 
     public function testAReservationTheServerRefusesThrows(): void
